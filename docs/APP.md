@@ -1,5 +1,5 @@
 # PulseBill — Subscriber Billing System
-- Version: v1.1 · Level: 1 Prototype · Updated: 2026-11-29
+- Version: v1.2 · Level: 1 Prototype · Updated: 2026-11-29
 - File: index.html · Working style: Pair · Git: local Git
 
 ## Idea and users
@@ -7,7 +7,7 @@ A single-file SaaS subscriber billing application where **Admins** manage subscr
 
 Roles (via Demo Role Switcher at Level 1):
 - **Admin**: Full access to all subscribers, invoice generation, all generated invoices, payment acceptance/recording, dashboard, and settings.
-- **Subscriber**: Scoped to the active demo subscriber account; views own dashboard, own invoices, payment history/receipts, and pays open invoices.
+- **Subscriber**: Scoped to the active demo subscriber account; views own dashboard, own invoices, payment history/receipts, activity affecting their account, and pays open invoices.
 
 ## Main journey
 1. Admin selects a subscriber (or adds one) and manually generates an invoice with line items and a due date.
@@ -25,6 +25,7 @@ Roles (via Demo Role Switcher at Level 1):
 | Receipt Detail | `#/receipts/:id` | Admin (all), Subscriber (own) |
 | Subscribers List | `#/subscribers` | Admin |
 | Subscriber Detail / Edit | `#/subscribers/:id` | Admin |
+| Activity Log | `#/activity` | Admin (all), Subscriber (own) |
 | Settings | `#/settings` | Admin |
 | Self-Tests | `#/__tests` | Admin, Subscriber |
 
@@ -34,7 +35,8 @@ Roles (via Demo Role Switcher at Level 1):
 | `Subscriber` | `id` (uuid), `name` (string), `email` (string), `plan` (string), `status` (`active` \| `paused` \| `cancelled`), `createdAt`, `updatedAt` | Demo subscriber identity used when switching to Subscriber role |
 | `Invoice` | `id` (uuid), `number` (string), `subscriberId` (uuid), `issueDate` (ISO), `dueDate` (ISO), `lineItems` (`{ description, qty, unitPriceCents }[]`), `notes` (string), `cancelledAt` (ISO\|null), `createdAt`, `updatedAt` | Total, paid, balance, and status (`Unpaid`, `Partially paid`, `Paid`, `Overdue`, `Cancelled`) are derived in `SERVICE` |
 | `Payment` | `id` (uuid), `receiptNumber` (string), `invoiceId` (uuid), `subscriberId` (uuid), `amountCents` (int), `method` (`card` \| `bank_transfer` \| `cash` \| `ach`), `reference` (string), `recordedBy` (`admin` \| `subscriber`), `paidAt` (ISO), `createdAt`, `updatedAt` | Integer cents; payment cannot exceed invoice remaining balance |
-| `Settings` | `businessName` (string), `currency` (string), `invoicePrefix` (string), `receiptPrefix` (string), `defaultDueDays` (int), `schemaVersion` (int) | Stored under `pulsebill:` key prefix in `localStorage` |
+| `ActivityEvent` | `id` (uuid), `type` (`invoice.generated` \| `payment.recorded` \| `invoice.cancelled`), `invoiceId` (uuid), `subscriberId` (uuid), `actorRole` (`admin` \| `subscriber`), `actorLabel` (string), `summary` (string), `createdAt` (ISO), optional `paymentId`, `amountCents`, `method` | Append-only demo audit trail; no real identity or tamper-proof guarantee at Level 1 |
+| `Settings` | `businessName` (string), `currency` (string), `invoicePrefix` (string), `receiptPrefix` (string), `defaultDueDays` (int), `schemaVersion` (int) | Stored under `pulsebill:` key prefix in `localStorage`; database schema is v2 |
 
 ## Key figures
 | Figure | Formula | Period |
@@ -60,7 +62,7 @@ Roles (via Demo Role Switcher at Level 1):
 | F-07 | Accept & Record Payments (Admin records payment; Subscriber simulated checkout with decline toggle; partial/full; overpayment & double-submit guards; receipt view) | Done | v1.0 |
 | F-08 | Settings screen & built-in self-tests (`#/__tests`) for `SCHEMAS` and `SERVICE` | Done | v1.0 |
 | F-09 | CSV export of the currently filtered invoices and payments (role-scoped; BOM + RFC 4180 quoting + formula-injection escaping) | Done | v1.1 |
-| F-10 | Activity & audit history log (who generated, paid, or cancelled) | Backlog | v1.2 |
+| F-10 | Activity & audit history log (who generated, paid, or cancelled; role-scoped, filterable, schema v2 migration) | Done | v1.2 |
 | F-11 | Bulk / recurring invoice generation by plan | Backlog | v1.3 |
 | F-12 | Level 2 upgrade: IndexedDB storage, JSON backup export/import, CSP | Backlog | v2.0 |
 
@@ -72,6 +74,8 @@ Roles (via Demo Role Switcher at Level 1):
 | 2026-11-29 | Store money as integer cents; allow partial payments; default currency `USD` | Avoids floating-point rounding bugs and supports real-world partial payment workflows |
 | 2026-11-29 | Calm indigo/slate SaaS UI, light mode first with dark toggle, local Git | High readability for financial figures and full reversibility |
 | 2026-11-29 | CSV export is read-only and derives from the current filtered view; no data shape change or migration | Exports cannot mutate stored records, and subscribers cannot escape their role scope via URL query |
+| 2026-11-29 | F-10 scope 1 approved at Gate 2: full Activity Log for Admin and role-scoped Subscriber views | Product owner selected the complete option over admin-only or dashboard-feed alternatives |
+| 2026-11-29 | Activity events are appended only inside successful billing actions and written in one `localStorage` commit | Failed validation, declined payments, duplicates, and invalid cancellations must not create audit entries |
 
 ## Versions
 | Version | Date | Changes |
@@ -79,6 +83,7 @@ Roles (via Demo Role Switcher at Level 1):
 | v1.0 | 2026-11-29 | Built Version 1 in `index.html`: shell, `localStorage` store, Admin & Subscriber dashboards, subscribers CRUD, manual invoice generator, invoices list/detail, accept & pay payments with receipts, settings, and `#/__tests` |
 | v1.0 (fix) | 2026-11-29 | Bug fix: `UTILS.formatDate` now formats stored dates in UTC so date-only invoice dates no longer shift a day in timezones behind UTC; regression test added to `#/__tests` |
 | v1.1 | 2026-11-29 | Added F-09: **Export CSV** buttons on filtered Invoices and Payments tables; UTF-8 BOM, RFC 4180 quoting, and spreadsheet formula-injection escaping; shared role-scoped query helpers used by both tables and exports; self-tests extended |
+| v1.2 | 2026-11-29 | Added F-10: **Activity Log** at `#/activity` with newest-first events, type/actor/subscriber filters, search, pagination, and links; schema v1→v2 migration adds `activity` without data loss; seed history derived from demo records; audit events written for invoice generation, payment recording, and cancellation; self-tests extended to 11 |
 
 ## Feedback and open questions
 - ✅ Gate 3: v1.0 accepted by the product owner on 2026-11-29.
@@ -86,3 +91,6 @@ Roles (via Demo Role Switcher at Level 1):
 - Local-only Git identity used for the commit: `OpenCode Agent <agent@localhost>` (no global Git config was changed).
 - ✅ Gate 3: v1.1 (F-09, CSV export) accepted by the product owner on 2026-11-29.
 - ✅ Gate 4: v1.1 committed locally with message `feat(export): add filtered CSV export [v1.1]` (no remote is configured, so nothing was pushed).
+- ✅ Gate 2: F-10 / v1.2 scope 1 (full Activity Log for Admin + role-scoped Subscriber) approved by the product owner on 2026-11-29.
+- ✅ Gate 3: v1.2 (F-10, Activity & audit history) accepted by the product owner on 2026-11-29.
+- ✅ Gate 4: v1.2 committed locally with message `feat(activity): add role-scoped audit log [v1.2]` (no remote is configured, so nothing was pushed).

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PulseBill — Subscriber Billing System</title>
-  <!-- APP: PulseBill · v1.1 · Level 1 · 2026-11-29 · accepted at Gate 3 · changelog at the end of this file -->
+  <!-- APP: PulseBill · v1.2 · Level 1 · 2026-11-29 · accepted at Gate 3 · committed locally at Gate 4 · changelog at the end of this file -->
   <style>
     /* THEME – CSS variables for light and dark surfaces, semantic status, and charts */
     :root {
@@ -657,15 +657,20 @@
   // CONFIG – app metadata, roles, enums, plan presets, navigation items
   const CONFIG = {
     appName: "PulseBill",
-    version: "1.1",
+    version: "1.2",
     level: "Level 1 · Prototype",
     storagePrefix: "pulsebill:",
-    schemaVersion: 1,
+    schemaVersion: 2,
     locale: "en-US",
     defaultCurrency: "USD",
     currencies: ["USD", "EUR", "GBP", "CAD", "AUD"],
     roles: { ADMIN: "admin", SUBSCRIBER: "subscriber" },
     invoiceStatuses: ["Unpaid", "Partially paid", "Paid", "Overdue", "Cancelled"],
+    activityTypes: [
+      { value: "invoice.generated", label: "Invoice generated" },
+      { value: "payment.recorded", label: "Payment recorded" },
+      { value: "invoice.cancelled", label: "Invoice cancelled" }
+    ],
     paymentMethods: [
       { value: "card", label: "Card" },
       { value: "bank_transfer", label: "Bank Transfer" },
@@ -703,6 +708,7 @@
       {
         title: "System",
         items: [
+          { id: "activity", label: "Activity Log", route: "#/activity", roles: ["admin", "subscriber"], icon: "history" },
           { id: "settings", label: "Settings", route: "#/settings", roles: ["admin"], icon: "settings" },
           { id: "tests", label: "Self-Tests", route: "#/__tests", roles: ["admin", "subscriber"], icon: "check" }
         ]
@@ -961,6 +967,52 @@
           method,
           reference,
           paidAt: new Date(paidMs).toISOString()
+        }
+      };
+    },
+
+    validateActivityEvent(input) {
+      const fieldErrors = {};
+      const type = String(input?.type || "").trim();
+      const invoiceId = String(input?.invoiceId || "").trim();
+      const subscriberId = String(input?.subscriberId || "").trim();
+      const actorRole = String(input?.actorRole || "").trim();
+      const actorLabel = String(input?.actorLabel || "").trim().slice(0, 80);
+      const summary = String(input?.summary || "").trim().slice(0, 160);
+      const createdAt = String(input?.createdAt || "").trim();
+      const paymentId = String(input?.paymentId || "").trim();
+      const method = String(input?.method || "").trim();
+
+      if (!CONFIG.activityTypes.some((t) => t.value === type)) fieldErrors.type = "Choose a valid activity type.";
+      if (!invoiceId) fieldErrors.invoiceId = "Activity must reference an invoice.";
+      if (!subscriberId) fieldErrors.subscriberId = "Activity must reference a subscriber.";
+      if (actorRole !== CONFIG.roles.ADMIN && actorRole !== CONFIG.roles.SUBSCRIBER) fieldErrors.actorRole = "Invalid actor role.";
+      if (actorLabel.length < 2) fieldErrors.actorLabel = "Actor name is required.";
+      if (summary.length < 2) fieldErrors.summary = "Summary is required.";
+      const createdMs = Date.parse(createdAt);
+      if (!createdAt || Number.isNaN(createdMs)) fieldErrors.createdAt = "Enter a valid activity timestamp.";
+
+      let amountCents = null;
+      if (input?.amountCents !== undefined && input?.amountCents !== null && input?.amountCents !== "") {
+        amountCents = Number(input.amountCents);
+        if (!Number.isInteger(amountCents) || amountCents < 0) fieldErrors.amountCents = "Amount must be a non-negative integer in cents.";
+      }
+      if (method && !CONFIG.paymentMethods.some((m) => m.value === method)) fieldErrors.method = "Invalid payment method.";
+
+      if (Object.keys(fieldErrors).length) return { ok: false, fieldErrors };
+      return {
+        ok: true,
+        data: {
+          type,
+          invoiceId,
+          subscriberId,
+          actorRole,
+          actorLabel,
+          summary,
+          createdAt: new Date(createdMs).toISOString(),
+          ...(paymentId ? { paymentId } : {}),
+          ...(amountCents !== null ? { amountCents } : {}),
+          ...(method ? { method } : {})
         }
       };
     },
@@ -1263,6 +1315,64 @@
       return SERVICE.filterAndSortPayments(db.payments, db.invoices, db.subscribers, effectiveQuery);
     },
 
+    enrichActivity(events, invoices, subscribers, payments = []) {
+      const invMap = new Map((invoices || []).map((i) => [i.id, i]));
+      const subMap = new Map((subscribers || []).map((s) => [s.id, s]));
+      const payMap = new Map((payments || []).map((p) => [p.id, p]));
+      return (events || []).map((event) => {
+        const inv = invMap.get(event.invoiceId);
+        const sub = subMap.get(event.subscriberId);
+        const pay = event.paymentId ? payMap.get(event.paymentId) : null;
+        const typeCfg = CONFIG.activityTypes.find((t) => t.value === event.type);
+        return {
+          ...event,
+          invoiceNumber: inv ? inv.number : "—",
+          subscriberName: sub ? sub.name : "Unknown Subscriber",
+          subscriberEmail: sub ? sub.email : "",
+          receiptNumber: pay ? pay.receiptNumber : "",
+          typeLabel: typeCfg ? typeCfg.label : event.type,
+          methodLabel: event.method ? methodLabel(event.method) : ""
+        };
+      });
+    },
+
+    filterAndSortActivity(enrichedEvents, query = {}) {
+      const q = String(query.q || "").trim().toLowerCase();
+      const type = query.type || "all";
+      const actorRole = query.actorRole || "all";
+      const subscriberId = query.subscriberId || "all";
+
+      const filtered = (enrichedEvents || []).filter((event) => {
+        if (type !== "all" && event.type !== type) return false;
+        if (actorRole !== "all" && event.actorRole !== actorRole) return false;
+        if (subscriberId !== "all" && event.subscriberId !== subscriberId) return false;
+        if (q) {
+          const hay = `${event.summary} ${event.invoiceNumber} ${event.subscriberName} ${event.subscriberEmail} ${event.actorLabel} ${event.receiptNumber}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      return filtered.sort((a, b) => {
+        const cmp = String(a.createdAt).localeCompare(String(b.createdAt));
+        return cmp === 0 ? String(b.id || "").localeCompare(String(a.id || "")) : -cmp;
+      });
+    },
+
+    getScopedActivity(db, role, subscriberId, query = {}) {
+      const isAdmin = role === CONFIG.roles.ADMIN;
+      const scoped = isAdmin
+        ? (db.activity || [])
+        : (db.activity || []).filter((e) => e.subscriberId === subscriberId);
+      const enriched = SERVICE.enrichActivity(scoped, db.invoices, db.subscribers, db.payments);
+      // For subscribers, any subscriberId in the URL is ignored: the scope is always their own account.
+      const effectiveQuery = isAdmin ? query : { ...query, subscriberId };
+      return {
+        allCount: enriched.length,
+        filtered: SERVICE.filterAndSortActivity(enriched, effectiveQuery)
+      };
+    },
+
     buildInvoicesCsv(enrichedInvoices, currency = CONFIG.defaultCurrency) {
       const headers = [
         "Invoice #", "Subscriber", "Subscriber Email", "Issue Date",
@@ -1434,7 +1544,50 @@
       schemaVersion: CONFIG.schemaVersion
     };
 
-    return { schemaVersion: CONFIG.schemaVersion, subscribers, invoices, payments, settings };
+    // Activity log is derived from the seed records so the new screen has realistic history.
+    const activity = [];
+    invoices.forEach((inv) => {
+      activity.push({
+        id: `act-gen-${inv.id}`,
+        type: "invoice.generated",
+        invoiceId: inv.id,
+        subscriberId: inv.subscriberId,
+        actorRole: CONFIG.roles.ADMIN,
+        actorLabel: "Alex Morgan",
+        summary: `Generated invoice ${inv.number}`,
+        createdAt: inv.createdAt
+      });
+      if (inv.cancelledAt) {
+        activity.push({
+          id: `act-cancel-${inv.id}`,
+          type: "invoice.cancelled",
+          invoiceId: inv.id,
+          subscriberId: inv.subscriberId,
+          actorRole: CONFIG.roles.ADMIN,
+          actorLabel: "Alex Morgan",
+          summary: `Cancelled invoice ${inv.number}`,
+          createdAt: inv.cancelledAt
+        });
+      }
+    });
+    payments.forEach((pay) => {
+      const sub = subscribers.find((s) => s.id === pay.subscriberId);
+      activity.push({
+        id: `act-pay-${pay.id}`,
+        type: "payment.recorded",
+        invoiceId: pay.invoiceId,
+        subscriberId: pay.subscriberId,
+        actorRole: pay.recordedBy,
+        actorLabel: pay.recordedBy === CONFIG.roles.SUBSCRIBER && sub ? sub.name : "Alex Morgan",
+        summary: `Recorded payment ${pay.receiptNumber}`,
+        paymentId: pay.id,
+        amountCents: pay.amountCents,
+        method: pay.method,
+        createdAt: pay.paidAt
+      });
+    });
+
+    return { schemaVersion: CONFIG.schemaVersion, subscribers, invoices, payments, activity, settings };
   }
 
   // STORE – the ONLY module touching localStorage; async API with migrations and Result objects
@@ -1451,15 +1604,17 @@
           subscribers: Array.isArray(rawDb.subscribers) ? rawDb.subscribers : [],
           invoices: Array.isArray(rawDb.invoices) ? rawDb.invoices : [],
           payments: Array.isArray(rawDb.payments) ? rawDb.payments : [],
+          activity: Array.isArray(rawDb.activity) ? rawDb.activity : [],
           settings: rawDb.settings || createSeedData().settings
         };
       }
-      // Future migrations bump schemaVersion step by step while preserving existing records
+      // v1 → v2: add the activity log while preserving every existing record.
       return {
         schemaVersion: CONFIG.schemaVersion,
         subscribers: Array.isArray(rawDb.subscribers) ? rawDb.subscribers : [],
         invoices: Array.isArray(rawDb.invoices) ? rawDb.invoices : [],
         payments: Array.isArray(rawDb.payments) ? rawDb.payments : [],
+        activity: Array.isArray(rawDb.activity) ? rawDb.activity : [],
         settings: { ...createSeedData().settings, ...(rawDb.settings || {}), schemaVersion: CONFIG.schemaVersion }
       };
     }
@@ -1474,6 +1629,7 @@
         }
         const parsed = JSON.parse(rawStr);
         const migrated = migrate(parsed);
+        if (Number(parsed.schemaVersion || 0) !== migrated.schemaVersion) writeDb(migrated);
         return { ok: true, data: migrated };
       } catch (err) {
         return { ok: false, error: "Unable to read local browser storage. Check private mode or storage permissions." };
@@ -1487,6 +1643,15 @@
       } catch (err) {
         return { ok: false, error: "Unable to save changes to browser storage (quota exceeded or blocked)." };
       }
+    }
+
+    // Events are appended before the single writeDb call, so the record and its audit entry commit together.
+    function appendActivity(db, event) {
+      const valid = SCHEMAS.validateActivityEvent(event);
+      if (!valid.ok) return { ok: false, error: "Unable to record activity." };
+      db.activity = Array.isArray(db.activity) ? db.activity : [];
+      db.activity.unshift({ id: uid(), ...valid.data });
+      return { ok: true };
     }
 
     return {
@@ -1538,7 +1703,7 @@
         return saved.ok ? { ok: true, data: updated } : saved;
       },
 
-      async createInvoice(input) {
+      async createInvoice(input, actor = { role: CONFIG.roles.ADMIN, label: "Billing Admin" }) {
         const valid = SCHEMAS.validateInvoice(input);
         if (!valid.ok) return { ok: false, error: "Please fix the highlighted invoice fields.", fieldErrors: valid.fieldErrors };
         const res = readDb();
@@ -1561,11 +1726,21 @@
           updatedAt: now
         };
         db.invoices.unshift(invoice);
+        const act = appendActivity(db, {
+          type: "invoice.generated",
+          invoiceId: invoice.id,
+          subscriberId: invoice.subscriberId,
+          actorRole: actor.role,
+          actorLabel: actor.label,
+          summary: `Generated invoice ${number}`,
+          createdAt: now
+        });
+        if (!act.ok) return act;
         const saved = writeDb(db);
         return saved.ok ? { ok: true, data: invoice } : saved;
       },
 
-      async cancelInvoice(invoiceId) {
+      async cancelInvoice(invoiceId, actor = { role: CONFIG.roles.ADMIN, label: "Billing Admin" }) {
         const res = readDb();
         if (!res.ok) return res;
         const db = res.data;
@@ -1577,11 +1752,21 @@
         if (paid > 0) return { ok: false, error: "Cannot cancel an invoice that already has recorded payments." };
         const now = new Date().toISOString();
         db.invoices[idx] = { ...inv, cancelledAt: now, updatedAt: now };
+        const act = appendActivity(db, {
+          type: "invoice.cancelled",
+          invoiceId: inv.id,
+          subscriberId: inv.subscriberId,
+          actorRole: actor.role,
+          actorLabel: actor.label,
+          summary: `Cancelled invoice ${inv.number}`,
+          createdAt: now
+        });
+        if (!act.ok) return act;
         const saved = writeDb(db);
         return saved.ok ? { ok: true, data: db.invoices[idx] } : saved;
       },
 
-      async recordPayment(input, actorRole, idempotencyKey = "") {
+      async recordPayment(input, actorRole, idempotencyKey = "", actorLabel = "") {
         if (idempotencyKey && idempotencySeen.has(idempotencyKey)) {
           return { ok: false, error: "Duplicate payment submission blocked." };
         }
@@ -1597,7 +1782,6 @@
           return { ok: false, error: ruleCheck.error, fieldErrors: { amountCents: ruleCheck.error } };
         }
 
-        if (idempotencyKey) idempotencySeen.add(idempotencyKey);
         const now = new Date().toISOString();
         const receiptNumber = SERVICE.nextSequentialNumber(
           db.settings.receiptPrefix || "RCT",
@@ -1617,7 +1801,23 @@
           updatedAt: now
         };
         db.payments.unshift(payment);
+        const sub = db.subscribers.find((s) => s.id === invoice.subscriberId);
+        const label = actorLabel || (actorRole === CONFIG.roles.SUBSCRIBER ? (sub ? sub.name : "Subscriber") : "Billing Admin");
+        const act = appendActivity(db, {
+          type: "payment.recorded",
+          invoiceId: invoice.id,
+          subscriberId: invoice.subscriberId,
+          actorRole,
+          actorLabel: label,
+          summary: `Recorded payment ${receiptNumber}`,
+          paymentId: payment.id,
+          amountCents: payment.amountCents,
+          method: payment.method,
+          createdAt: now
+        });
+        if (!act.ok) return act;
         const saved = writeDb(db);
+        if (saved.ok && idempotencyKey) idempotencySeen.add(idempotencyKey);
         return saved.ok ? { ok: true, data: payment } : saved;
       },
 
@@ -1687,13 +1887,14 @@
           "payments:list",
           "payments:accept",
           "receipts:view",
+          "activity:list",
           "subscribers:manage",
           "settings:manage"
         ].includes(action);
       }
       if (role === CONFIG.roles.SUBSCRIBER) {
         const ownsResource = !resource || resource.subscriberId === SESSION.state.subscriberId;
-        if (action === "dashboard:view" || action === "invoices:list" || action === "payments:list") return true;
+        if (action === "dashboard:view" || action === "invoices:list" || action === "payments:list" || action === "activity:list") return true;
         if (action === "invoices:view" || action === "receipts:view") return ownsResource;
         if (action === "payments:payOnline") return ownsResource;
         return false;
@@ -1712,6 +1913,7 @@
       users: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
       settings: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
       check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>',
+      history: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 16 14"/></svg>',
       menu: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg>',
       sun: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>',
       moon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
@@ -2784,6 +2986,123 @@
       };
     },
 
+    renderActivity(db, query) {
+      if (!SESSION.can(SESSION.state.role, "activity:list")) {
+        return VIEWS.renderForbidden("You do not have permission to view activity history.");
+      }
+      const isAdmin = SESSION.state.role === CONFIG.roles.ADMIN;
+      const currency = db.settings.currency;
+      const { allCount, filtered } = SERVICE.getScopedActivity(db, SESSION.state.role, SESSION.state.subscriberId, query);
+      const pageSize = 10;
+      const page = Math.max(1, Number.parseInt(query.page || "1", 10) || 1);
+      const slice = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+      const typeBadge = (event) => {
+        const cfg = {
+          "invoice.generated": { cls: "badge-info", glyph: "+" },
+          "payment.recorded": { cls: "badge-success", glyph: "✓" },
+          "invoice.cancelled": { cls: "badge-muted", glyph: "×" }
+        }[event.type] || { cls: "badge-muted", glyph: "•" };
+        return html`<span class="badge ${cfg.cls}"><span aria-hidden="true">${cfg.glyph}</span>${event.typeLabel}</span>`;
+      };
+
+      return {
+        title: "Activity Log",
+        body: html`
+          <div class="page-header">
+            <div>
+              <h1>Activity Log</h1>
+              <p class="text-muted text-sm">${isAdmin
+                ? "Audit who generated invoices, recorded payments, and cancelled invoices."
+                : "Review billing activity recorded for your account."}</p>
+            </div>
+            <div class="page-header-actions">
+              <span class="badge badge-muted">${filtered.length} event${filtered.length === 1 ? "" : "s"}</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <select class="select" style="width:190px;" aria-label="Filter by activity type" data-action="activity-filter-type">
+                  <option value="all" ${(query.type || "all") === "all" ? raw("selected") : ""}>All activity types</option>
+                  ${CONFIG.activityTypes.map((t) => html`<option value="${t.value}" ${query.type === t.value ? raw("selected") : ""}>${t.label}</option>`)}
+                </select>
+                <select class="select" style="width:170px;" aria-label="Filter by actor role" data-action="activity-filter-actor">
+                  <option value="all" ${(query.actorRole || "all") === "all" ? raw("selected") : ""}>All actors</option>
+                  <option value="admin" ${query.actorRole === "admin" ? raw("selected") : ""}>Billing Admin</option>
+                  <option value="subscriber" ${query.actorRole === "subscriber" ? raw("selected") : ""}>Subscribers</option>
+                </select>
+              </div>
+              <div class="toolbar-group">
+                ${isAdmin ? html`
+                  <select class="select" style="width:190px;" aria-label="Filter by subscriber" data-action="activity-filter-subscriber">
+                    <option value="all" ${(query.subscriberId || "all") === "all" ? raw("selected") : ""}>All subscribers</option>
+                    ${db.subscribers.map((s) => html`<option value="${s.id}" ${query.subscriberId === s.id ? raw("selected") : ""}>${s.name}</option>`)}
+                  </select>
+                ` : ""}
+                <input type="search" id="activity-search-input" class="input" style="width:230px;" placeholder="Search events, invoices, actors..." value="${query.q || ""}" aria-label="Search activity" data-action="activity-search">
+              </div>
+            </div>
+
+            ${allCount === 0
+              ? UI.emptyState({
+                  iconName: "history",
+                  title: "No activity recorded yet",
+                  description: "Generated invoices, payments, and cancellations will appear here."
+                })
+              : filtered.length === 0
+                ? UI.emptyState({
+                    iconName: "search",
+                    title: "No matching activity",
+                    description: "Try clearing a filter or searching for something else."
+                  })
+                : html`
+                  <div class="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>When</th><th>Event</th><th>Invoice</th>
+                          <th>Subscriber</th><th>Actor</th><th>Details</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${slice.map((event) => html`
+                          <tr>
+                            <td class="text-sm">
+                              ${formatDateTime(event.createdAt)}
+                              <div class="text-xs text-muted">${formatRelativeDate(event.createdAt)}</div>
+                            </td>
+                            <td>${typeBadge(event)}</td>
+                            <td class="mono">${event.invoiceNumber === "—"
+                              ? "—"
+                              : html`<a href="#/invoices/${event.invoiceId}">${event.invoiceNumber}</a>`}</td>
+                            <td>${event.subscriberName}</td>
+                            <td>
+                              ${event.actorLabel}
+                              <div class="text-xs text-muted">${event.actorRole}</div>
+                            </td>
+                            <td class="text-sm">
+                              <div>${event.summary}</div>
+                              ${event.type === "payment.recorded" ? html`
+                                <div class="text-xs text-muted">
+                                  ${formatMoney(event.amountCents || 0, currency)} · ${event.methodLabel || "Payment"}
+                                  ${event.receiptNumber ? html` · <a href="#/receipts/${event.paymentId}">${event.receiptNumber}</a>` : ""}
+                                </div>
+                              ` : ""}
+                            </td>
+                          </tr>
+                        `)}
+                      </tbody>
+                    </table>
+                  </div>
+                  ${UI.paginationControls(filtered.length, page, pageSize, "/activity", query)}
+                `}
+          </div>
+        `
+      };
+    },
+
     renderSettings(db) {
       if (!SESSION.can(SESSION.state.role, "settings:manage")) {
         return VIEWS.renderForbidden("Only Admins can change billing settings.");
@@ -2906,6 +3225,7 @@
         const id = path.slice("/subscribers/".length);
         return { navId: "subscribers", crumb: "Subscriber Detail", ...VIEWS.renderSubscriberDetail(db, id) };
       }
+      if (path === "/activity") return { navId: "activity", crumb: "Activity Log", ...VIEWS.renderActivity(db, query) };
       if (path === "/settings") return { navId: "settings", crumb: "Settings", ...VIEWS.renderSettings(db) };
       if (path === "/__tests") return { navId: "tests", crumb: "Self-Tests", ...VIEWS.renderTests() };
 
@@ -3065,6 +3385,49 @@
         assert(payLines[1].includes("'=EVIL()"), "Formula escaped in payment CSV");
         assert(payLines[1].includes("'@SUM(A1)"), "Reference formula escaped in payment CSV");
         assert(payLines[1].includes("12.50"), "Amount exported as decimal dollars");
+      });
+
+      test("SCHEMAS.validateActivityEvent accepts complete events and rejects invalid input", (assert) => {
+        const good = SCHEMAS.validateActivityEvent({
+          type: "payment.recorded",
+          invoiceId: "inv-1",
+          subscriberId: "sub-1",
+          actorRole: "subscriber",
+          actorLabel: "Elena Vance",
+          summary: "Recorded payment RCT-2026-000001",
+          paymentId: "pay-1",
+          amountCents: 2900,
+          method: "card",
+          createdAt: "2026-11-29T10:00:00.000Z"
+        });
+        assert(good.ok && good.data.amountCents === 2900 && good.data.paymentId === "pay-1", "Expected valid activity event");
+        const bad = SCHEMAS.validateActivityEvent({
+          type: "unknown", invoiceId: "", subscriberId: "", actorRole: "hacker",
+          actorLabel: "X", summary: "Y", createdAt: "not-a-date", amountCents: -1
+        });
+        assert(!bad.ok && bad.fieldErrors.type && bad.fieldErrors.createdAt && bad.fieldErrors.amountCents, "Expected field errors");
+      });
+
+      test("SERVICE activity scoping, filters, and seed history stay coherent", (assert) => {
+        const db = createSeedData(new Date("2026-11-29T12:00:00.000Z"));
+        const expected = db.invoices.length + db.payments.length + db.invoices.filter((i) => i.cancelledAt).length;
+        assert(db.activity.length === expected, `Expected ${expected} seed events, got ${db.activity.length}`);
+
+        const enriched = SERVICE.enrichActivity(db.activity, db.invoices, db.subscribers, db.payments);
+        assert(enriched.every((e) => e.invoiceNumber && e.subscriberName !== "Unknown Subscriber"), "Every event should enrich to a known invoice and subscriber");
+
+        const admin = SERVICE.getScopedActivity(db, CONFIG.roles.ADMIN, "sub-acme", {});
+        const own = SERVICE.getScopedActivity(db, CONFIG.roles.SUBSCRIBER, "sub-elena", {});
+        const spoofed = SERVICE.getScopedActivity(db, CONFIG.roles.SUBSCRIBER, "sub-elena", { subscriberId: "sub-acme" });
+        assert(admin.allCount === db.activity.length, "Admin should see all activity");
+        assert(own.allCount > 0 && own.filtered.every((e) => e.subscriberId === "sub-elena"), "Subscriber should see only own activity");
+        assert(spoofed.filtered.length === own.filtered.length && spoofed.filtered.every((e) => e.subscriberId === "sub-elena"), "Subscriber URL override must be ignored");
+
+        const cancelled = SERVICE.filterAndSortActivity(enriched, { type: "invoice.cancelled" });
+        assert(cancelled.length === db.invoices.filter((i) => i.cancelledAt).length, "Type filter should return only cancellations");
+        if (cancelled.length > 1) {
+          assert(cancelled[0].createdAt >= cancelled[cancelled.length - 1].createdAt, "Events should be newest-first");
+        }
       });
 
       return cases;
@@ -3435,6 +3798,7 @@
         { label: "Dashboard", route: "#/dashboard", hint: "Screen" },
         { label: "Invoices", route: "#/invoices", hint: "Screen" },
         { label: "Payments & Receipts", route: "#/payments", hint: "Screen" },
+        { label: "Activity Log", route: "#/activity", hint: "Screen" },
         ...(role === "admin" ? [
           { label: "Generate Invoice", route: "#/invoices/new", hint: "Action" },
           { label: "Subscribers", route: "#/subscribers", hint: "Screen" },
@@ -3482,6 +3846,7 @@
       const debouncedInvSearch = debounce((val) => updateRouteQuery({ q: val }, "invoice-search-input"), 200);
       const debouncedPaySearch = debounce((val) => updateRouteQuery({ q: val }, "payment-search-input"), 200);
       const debouncedSubSearch = debounce((val) => updateRouteQuery({ q: val }, "sub-search-input"), 200);
+      const debouncedActivitySearch = debounce((val) => updateRouteQuery({ q: val }, "activity-search-input"), 200);
 
       document.addEventListener("click", (e) => {
         const target = e.target.closest("[data-action]");
@@ -3576,7 +3941,7 @@
             confirmLabel: "Cancel Invoice",
             danger: true,
             onConfirm: async () => {
-              const res = await STORE.cancelInvoice(invoiceId);
+              const res = await STORE.cancelInvoice(invoiceId, { role: SESSION.state.role, label: "Billing Admin" });
               UI.closeModal();
               if (!res.ok) return UI.toast(res.error, "error");
               UI.toast("Invoice cancelled");
@@ -3586,7 +3951,7 @@
         } else if (action === "reset-demo-data") {
           UI.confirmDialog({
             title: "Reset Demo Data",
-            message: "This will replace your current subscribers, invoices, and payments with the original seed data.",
+            message: "This will replace your current subscribers, invoices, payments, and activity history with the original seed data.",
             confirmLabel: "Reset Data",
             danger: true,
             onConfirm: async () => {
@@ -3610,6 +3975,12 @@
           updateRouteQuery({ subscriberId: target.value });
         } else if (action === "payment-filter-method") {
           updateRouteQuery({ method: target.value });
+        } else if (action === "activity-filter-type") {
+          updateRouteQuery({ type: target.value });
+        } else if (action === "activity-filter-actor") {
+          updateRouteQuery({ actorRole: target.value });
+        } else if (action === "activity-filter-subscriber") {
+          updateRouteQuery({ subscriberId: target.value });
         }
       });
 
@@ -3619,6 +3990,7 @@
         if (action === "invoice-search") debouncedInvSearch(target.value);
         else if (action === "payment-search") debouncedPaySearch(target.value);
         else if (action === "subscriber-search") debouncedSubSearch(target.value);
+        else if (action === "activity-search") debouncedActivitySearch(target.value);
         else if (target.hasAttribute("data-li")) recalcGenerateInvoiceTotals();
       });
 
@@ -3644,7 +4016,7 @@
             dueDate: form.dueDate.value,
             notes: form.notes.value,
             lineItems
-          });
+          }, { role: SESSION.state.role, label: "Billing Admin" });
           btn.disabled = false;
           btn.textContent = "Generate Invoice";
 
@@ -3679,7 +4051,7 @@
             method: form.method.value,
             reference: form.reference.value,
             paidAt: form.paidAt.value
-          }, CONFIG.roles.ADMIN, form.getAttribute("data-idempotency"));
+          }, CONFIG.roles.ADMIN, form.getAttribute("data-idempotency"), "Billing Admin");
 
           if (!res.ok) {
             btn.disabled = false;
@@ -3713,7 +4085,7 @@
             method: form.method.value,
             reference: "ONLINE-" + Math.floor(1000 + Math.random() * 9000),
             paidAt: new Date().toISOString()
-          }, CONFIG.roles.SUBSCRIBER, form.getAttribute("data-idempotency"));
+          }, CONFIG.roles.SUBSCRIBER, form.getAttribute("data-idempotency"), currentDb.subscribers.find((s) => s.id === SESSION.state.subscriberId)?.name || "Subscriber");
 
           if (!res.ok) {
             btn.disabled = false;
@@ -3811,6 +4183,8 @@
        CHANGELOG: v1.0 fix – formatDate uses UTC for stored dates; regression test added (8/8 self-tests pass)
        CHANGELOG: v1.0 – accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29
        CHANGELOG: v1.1 – CSV export of filtered invoices and payments, with BOM, RFC 4180 quoting, and spreadsheet formula-injection escaping; shared role-scoped query helpers; self-tests added
-       CHANGELOG: v1.1 – accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29 -->
+       CHANGELOG: v1.1 – accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29
+       CHANGELOG: v1.2 – Activity & audit history: schema v2 migration preserves saved data; events for invoice generation, payments, and cancellations; role-scoped Activity Log with filters, pagination, links, and self-tests
+       CHANGELOG: v1.2 – Gate 2 approved on 2026-11-29; accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29 -->
 </body>
 </html>
