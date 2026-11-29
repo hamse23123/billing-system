@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PulseBill — Subscriber Billing System</title>
-  <!-- APP: PulseBill · v1.0 · Level 1 · 2026-11-29 · accepted at Gate 3 · changelog at the end of this file -->
+  <!-- APP: PulseBill · v1.1 · Level 1 · 2026-11-29 · accepted at Gate 3 · changelog at the end of this file -->
   <style>
     /* THEME – CSS variables for light and dark surfaces, semantic status, and charts */
     :root {
@@ -657,7 +657,7 @@
   // CONFIG – app metadata, roles, enums, plan presets, navigation items
   const CONFIG = {
     appName: "PulseBill",
-    version: "1.0",
+    version: "1.1",
     level: "Level 1 · Prototype",
     storagePrefix: "pulsebill:",
     schemaVersion: 1,
@@ -834,6 +834,35 @@
   function methodLabel(method) {
     const found = CONFIG.paymentMethods.find((m) => m.value === method);
     return found ? found.label : method;
+  }
+  function escapeCsvCell(value) {
+    let str = value == null ? "" : String(value);
+    // Prefix spreadsheet formula triggers to prevent CSV formula injection
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = "'" + str;
+    }
+    if (/[",\r\n]/.test(str)) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  }
+  function toCsvString(headers, rows) {
+    const lines = [headers.map(escapeCsvCell).join(",")];
+    for (const row of rows) {
+      lines.push(row.map(escapeCsvCell).join(","));
+    }
+    return lines.join("\r\n");
+  }
+  function downloadCsv(filename, csvText) {
+    const blob = new Blob(["\uFEFF" + csvText], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   // SCHEMAS – input validation returning { ok: true, data } | { ok: false, fieldErrors }
@@ -1214,6 +1243,64 @@
         invoices: ownInvoices.sort((a, b) => b.issueDate.localeCompare(a.issueDate)),
         payments: ownPayments
       };
+    },
+
+    getScopedInvoices(db, role, subscriberId, query = {}) {
+      const isAdmin = role === CONFIG.roles.ADMIN;
+      const scoped = isAdmin
+        ? (db.invoices || [])
+        : (db.invoices || []).filter((i) => i.subscriberId === subscriberId);
+      const enriched = scoped.map((i) => SERVICE.enrichInvoice(i, db.payments, db.subscribers));
+      return {
+        allCount: enriched.length,
+        filtered: SERVICE.filterAndSortInvoices(enriched, query)
+      };
+    },
+
+    getScopedPayments(db, role, subscriberId, query = {}) {
+      const isAdmin = role === CONFIG.roles.ADMIN;
+      const effectiveQuery = isAdmin ? query : { ...query, subscriberId };
+      return SERVICE.filterAndSortPayments(db.payments, db.invoices, db.subscribers, effectiveQuery);
+    },
+
+    buildInvoicesCsv(enrichedInvoices, currency = CONFIG.defaultCurrency) {
+      const headers = [
+        "Invoice #", "Subscriber", "Subscriber Email", "Issue Date",
+        "Due Date", "Status", "Total", "Paid", "Balance", "Currency", "Notes"
+      ];
+      const rows = (enrichedInvoices || []).map((inv) => [
+        inv.number,
+        inv.subscriberName,
+        inv.subscriberEmail,
+        toDateInputValue(inv.issueDate),
+        toDateInputValue(inv.dueDate),
+        inv.status,
+        centsToInput(inv.totalCents),
+        centsToInput(inv.paidCents),
+        centsToInput(inv.balanceCents),
+        currency,
+        inv.notes || ""
+      ]);
+      return toCsvString(headers, rows);
+    },
+
+    buildPaymentsCsv(enrichedPayments, currency = CONFIG.defaultCurrency) {
+      const headers = [
+        "Receipt #", "Invoice #", "Subscriber", "Method",
+        "Reference", "Paid Date", "Recorded By", "Amount", "Currency"
+      ];
+      const rows = (enrichedPayments || []).map((p) => [
+        p.receiptNumber,
+        p.invoiceNumber,
+        p.subscriberName,
+        methodLabel(p.method),
+        p.reference || "",
+        toDateInputValue(p.paidAt),
+        p.recordedBy,
+        centsToInput(p.amountCents),
+        currency
+      ]);
+      return toCsvString(headers, rows);
     }
   };
 
@@ -2082,12 +2169,7 @@
       const isAdmin = role === CONFIG.roles.ADMIN;
       const currency = db.settings.currency;
 
-      const scopedInvoices = isAdmin
-        ? db.invoices
-        : db.invoices.filter((i) => i.subscriberId === SESSION.state.subscriberId);
-
-      const enrichedAll = scopedInvoices.map((i) => SERVICE.enrichInvoice(i, db.payments, db.subscribers));
-      const filtered = SERVICE.filterAndSortInvoices(enrichedAll, query);
+      const { allCount, filtered } = SERVICE.getScopedInvoices(db, role, SESSION.state.subscriberId, query);
       const pageSize = 8;
       const page = Math.max(1, Number.parseInt(query.page || "1", 10) || 1);
       const slice = filtered.slice((page - 1) * pageSize, page * pageSize);
@@ -2107,6 +2189,7 @@
               <p class="text-muted text-sm">${isAdmin ? "View all generated invoices, filter by status or subscriber, and accept payments." : "Review your invoices, check balances, and submit payments."}</p>
             </div>
             <div class="page-header-actions">
+              <button type="button" class="btn btn-secondary" data-action="export-invoices-csv" ${filtered.length === 0 ? raw("disabled") : ""}>Export CSV</button>
               ${isAdmin ? html`<a class="btn btn-primary" href="#/invoices/new">+ Generate Invoice</a>` : ""}
             </div>
           </div>
@@ -2135,7 +2218,7 @@
               </div>
             </div>
 
-            ${enrichedAll.length === 0
+            ${allCount === 0
               ? UI.emptyState({
                   iconName: "invoice",
                   title: isAdmin ? "No invoices generated yet" : "No invoices yet",
@@ -2402,8 +2485,7 @@
     renderPayments(db, query) {
       const isAdmin = SESSION.state.role === CONFIG.roles.ADMIN;
       const currency = db.settings.currency;
-      const effectiveQuery = isAdmin ? query : { ...query, subscriberId: SESSION.state.subscriberId };
-      const filtered = SERVICE.filterAndSortPayments(db.payments, db.invoices, db.subscribers, effectiveQuery);
+      const filtered = SERVICE.getScopedPayments(db, SESSION.state.role, SESSION.state.subscriberId, query);
       const totalCents = filtered.reduce((s, p) => s + p.amountCents, 0);
       const pageSize = 10;
       const page = Math.max(1, Number.parseInt(query.page || "1", 10) || 1);
@@ -2418,6 +2500,7 @@
               <p class="text-muted text-sm">Filtered total: <strong class="num">${formatMoney(totalCents, currency)}</strong> across ${filtered.length} payments.</p>
             </div>
             <div class="page-header-actions">
+              <button type="button" class="btn btn-secondary" data-action="export-payments-csv" ${filtered.length === 0 ? raw("disabled") : ""}>Export CSV</button>
               ${isAdmin ? html`<button type="button" class="btn btn-primary" data-action="open-accept-payment">+ Accept Payment</button>` : ""}
             </div>
           </div>
@@ -2943,6 +3026,47 @@
         assert(dash.overdueCount === 1, "i1 should be overdue");
       });
 
+      test("escapeCsvCell & CSV builders prevent formula injection and format RFC 4180 rows", (assert) => {
+        assert(escapeCsvCell("=CMD('calc')") === "'=CMD('calc')", "Prefixes leading =");
+        assert(escapeCsvCell("+1+1") === "'+1+1", "Prefixes leading +");
+        assert(escapeCsvCell("-2+3") === "'-2+3", "Prefixes leading -");
+        assert(escapeCsvCell("@SUM(A1)") === "'@SUM(A1)", "Prefixes leading @");
+        assert(escapeCsvCell('Hello, "World"') === '"Hello, ""World"""', "Quotes commas and doubles quotes");
+
+        const csv = SERVICE.buildInvoicesCsv([{
+          number: "INV-2026-000001",
+          subscriberName: "=EVIL()",
+          subscriberEmail: "a@b.com",
+          issueDate: "2026-11-01T00:00:00.000Z",
+          dueDate: "2026-11-15T00:00:00.000Z",
+          status: "Unpaid",
+          totalCents: 7900,
+          paidCents: 0,
+          balanceCents: 7900,
+          notes: "Line 1, note"
+        }], "USD");
+        const lines = csv.split("\r\n");
+        assert(lines.length === 2, "Expected header + 1 row");
+        assert(lines[1].includes("'=EVIL()"), "Subscriber formula escaped in invoice CSV");
+        assert(lines[1].includes('"Line 1, note"'), "Comma field quoted");
+
+        const payCsv = SERVICE.buildPaymentsCsv([{
+          receiptNumber: "RCT-2026-000001",
+          invoiceNumber: "INV-2026-000001",
+          subscriberName: "=EVIL()",
+          method: "card",
+          reference: "@SUM(A1)",
+          paidAt: "2026-11-05T10:00:00.000Z",
+          recordedBy: "subscriber",
+          amountCents: 1250
+        }], "USD");
+        const payLines = payCsv.split("\r\n");
+        assert(payLines.length === 2, "Expected header + 1 payment row");
+        assert(payLines[1].includes("'=EVIL()"), "Formula escaped in payment CSV");
+        assert(payLines[1].includes("'@SUM(A1)"), "Reference formula escaped in payment CSV");
+        assert(payLines[1].includes("12.50"), "Amount exported as decimal dollars");
+      });
+
       return cases;
     }
   };
@@ -3428,6 +3552,22 @@
           openCommandPalette();
         } else if (action === "print-page") {
           window.print();
+        } else if (action === "export-invoices-csv") {
+          if (!SESSION.can(SESSION.state.role, "invoices:list") || !currentDb) return;
+          const { query } = parseHash(window.location.hash);
+          const { filtered } = SERVICE.getScopedInvoices(currentDb, SESSION.state.role, SESSION.state.subscriberId, query);
+          if (!filtered.length) return UI.toast("No matching invoices to export.", "error");
+          const csv = SERVICE.buildInvoicesCsv(filtered, currentDb.settings.currency);
+          downloadCsv(`pulsebill-invoices-${toDateInputValue(new Date().toISOString())}.csv`, csv);
+          UI.toast(`Exported ${filtered.length} invoice${filtered.length === 1 ? "" : "s"} to CSV`);
+        } else if (action === "export-payments-csv") {
+          if (!SESSION.can(SESSION.state.role, "payments:list") || !currentDb) return;
+          const { query } = parseHash(window.location.hash);
+          const filtered = SERVICE.getScopedPayments(currentDb, SESSION.state.role, SESSION.state.subscriberId, query);
+          if (!filtered.length) return UI.toast("No matching payments to export.", "error");
+          const csv = SERVICE.buildPaymentsCsv(filtered, currentDb.settings.currency);
+          downloadCsv(`pulsebill-payments-${toDateInputValue(new Date().toISOString())}.csv`, csv);
+          UI.toast(`Exported ${filtered.length} payment${filtered.length === 1 ? "" : "s"} to CSV`);
         } else if (action === "cancel-invoice") {
           const invoiceId = target.getAttribute("data-invoice-id");
           UI.confirmDialog({
@@ -3669,6 +3809,8 @@
   </script>
   <!-- CHANGELOG: v1.0 – Initial Level 1 prototype: shell, mock store, admin & subscriber dashboards, subscribers CRUD, manual invoice generation, invoices list/detail, accept & pay payments with receipts, settings, self-tests
        CHANGELOG: v1.0 fix – formatDate uses UTC for stored dates; regression test added (8/8 self-tests pass)
-       CHANGELOG: v1.0 – accepted at Gate 3 on 2026-11-29; initial commit pending Gate 4 approval -->
+       CHANGELOG: v1.0 – accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29
+       CHANGELOG: v1.1 – CSV export of filtered invoices and payments, with BOM, RFC 4180 quoting, and spreadsheet formula-injection escaping; shared role-scoped query helpers; self-tests added
+       CHANGELOG: v1.1 – accepted at Gate 3 and committed locally at Gate 4 on 2026-11-29 -->
 </body>
 </html>

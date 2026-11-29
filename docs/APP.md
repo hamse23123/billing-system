@@ -1,5 +1,5 @@
 # PulseBill — Subscriber Billing System
-- Version: v1.0 · Level: 1 Prototype · Updated: 2026-11-29
+- Version: v1.1 · Level: 1 Prototype · Updated: 2026-11-29
 - File: index.html · Working style: Pair · Git: local Git
 
 ## Idea and users
@@ -59,7 +59,7 @@ Roles (via Demo Role Switcher at Level 1):
 | F-06 | Invoices list & detail (search, status filter, subscriber filter, sort, pagination, URL hash state, role scoping, cancel invoice) | Done | v1.0 |
 | F-07 | Accept & Record Payments (Admin records payment; Subscriber simulated checkout with decline toggle; partial/full; overpayment & double-submit guards; receipt view) | Done | v1.0 |
 | F-08 | Settings screen & built-in self-tests (`#/__tests`) for `SCHEMAS` and `SERVICE` | Done | v1.0 |
-| F-09 | CSV export of filtered invoices and payments (with formula-injection escaping) | Backlog | v1.1 |
+| F-09 | CSV export of the currently filtered invoices and payments (role-scoped; BOM + RFC 4180 quoting + formula-injection escaping) | Done | v1.1 |
 | F-10 | Activity & audit history log (who generated, paid, or cancelled) | Backlog | v1.2 |
 | F-11 | Bulk / recurring invoice generation by plan | Backlog | v1.3 |
 | F-12 | Level 2 upgrade: IndexedDB storage, JSON backup export/import, CSP | Backlog | v2.0 |
@@ -71,14 +71,18 @@ Roles (via Demo Role Switcher at Level 1):
 | 2026-11-29 | Leave pre-existing workspace files (`DESIGN.md`, `PRODUCT.md`, `practical.html`, etc.) untouched | Separate prior artifact/draft in folder; new app lives cleanly in `index.html` and `docs/APP.md` |
 | 2026-11-29 | Store money as integer cents; allow partial payments; default currency `USD` | Avoids floating-point rounding bugs and supports real-world partial payment workflows |
 | 2026-11-29 | Calm indigo/slate SaaS UI, light mode first with dark toggle, local Git | High readability for financial figures and full reversibility |
+| 2026-11-29 | CSV export is read-only and derives from the current filtered view; no data shape change or migration | Exports cannot mutate stored records, and subscribers cannot escape their role scope via URL query |
 
 ## Versions
 | Version | Date | Changes |
 | ------- | ---- | ------- |
 | v1.0 | 2026-11-29 | Built Version 1 in `index.html`: shell, `localStorage` store, Admin & Subscriber dashboards, subscribers CRUD, manual invoice generator, invoices list/detail, accept & pay payments with receipts, settings, and `#/__tests` |
 | v1.0 (fix) | 2026-11-29 | Bug fix: `UTILS.formatDate` now formats stored dates in UTC so date-only invoice dates no longer shift a day in timezones behind UTC; regression test added to `#/__tests` |
+| v1.1 | 2026-11-29 | Added F-09: **Export CSV** buttons on filtered Invoices and Payments tables; UTF-8 BOM, RFC 4180 quoting, and spreadsheet formula-injection escaping; shared role-scoped query helpers used by both tables and exports; self-tests extended |
 
 ## Feedback and open questions
 - ✅ Gate 3: v1.0 accepted by the product owner on 2026-11-29.
 - ✅ Gate 4: committed locally as `7dbfeb9` (`feat(billing): build PulseBill v1.0 single-file prototype [v1.0]`). No remote is configured, so nothing was pushed.
 - Local-only Git identity used for the commit: `OpenCode Agent <agent@localhost>` (no global Git config was changed).
+- ✅ Gate 3: v1.1 (F-09, CSV export) accepted by the product owner on 2026-11-29.
+- ✅ Gate 4: v1.1 committed locally with message `feat(export): add filtered CSV export [v1.1]` (no remote is configured, so nothing was pushed).
