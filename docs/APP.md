@@ -79,4 +79,5 @@ Roles (via Demo Role Switcher at Level 1):
 | v1.0 (fix) | 2026-11-29 | Bug fix: `UTILS.formatDate` now formats stored dates in UTC so date-only invoice dates no longer shift a day in timezones behind UTC; regression test added to `#/__tests` |
 
 ## Feedback and open questions
-- Awaiting Gate 3 acceptance of v1.0 and Gate 4 approval to create the initial Git commit.
+- ✅ Gate 3: v1.0 accepted by the product owner on 2026-11-29.
+- Pending 🚦 Gate 4: approval to create the initial Git commit (no remote push unless a remote exists and is approved).
