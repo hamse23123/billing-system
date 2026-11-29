@@ -80,4 +80,5 @@ Roles (via Demo Role Switcher at Level 1):
 
 ## Feedback and open questions
 - ✅ Gate 3: v1.0 accepted by the product owner on 2026-11-29.
-- Pending 🚦 Gate 4: approval to create the initial Git commit (no remote push unless a remote exists and is approved).
+- ✅ Gate 4: committed locally as `7dbfeb9` (`feat(billing): build PulseBill v1.0 single-file prototype [v1.0]`). No remote is configured, so nothing was pushed.
+- Local-only Git identity used for the commit: `OpenCode Agent <agent@localhost>` (no global Git config was changed).
